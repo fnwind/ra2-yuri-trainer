@@ -18,7 +18,7 @@ python ra2-toolkit/server.py     # 或双击 启动工具.bat（需管理员权�
 
 ```
 ra2-toolkit/
-  server.py        HTTP 后端 + 动作执行 + 代码补丁集 + 0.3s tick 循环
+  server.py        HTTP 后端 + 动作执行 + 代码补丁集 + 0.3s tick 循环 + SSE 日志流
   memory.py        Win32 内存读写（含代码段 VirtualProtectEx 改页保护）
   hotkeys.py       全局热键（专用线程 + NULL 句柄 + PostThreadMessageW）
   index.html       界面，无框架、无构建
@@ -28,6 +28,10 @@ docs/
   REVERSE_NOTES.md  逆向前提：所有已验证偏移、补丁点、以及**排除过的错误路径**
 ```
 
+日志走 SSE（`/api/events` 事件流），不要改回轮询：轮询要自己维护游标去重，
+而且延迟天然比推送差一档。改动日志格式时务必保留 `seq`（去重）和 `b`（启动标识）两个字段——
+少了 `b`，服务重启后序号归 1，新日志会被前端当成旧的丢掉。
+
 ## 铁律
 
 1. **改内存偏移前必须实测**。不能凭印象、不能从别的项目抄。方法见 `docs/REVERSE_NOTES.md` 第 1 节。
@@ -35,7 +39,7 @@ docs/
    多个补丁点要整体回滚，不能留半开状态。
 3. **先在真实游戏进程上验证**。列表识别类改动先跑 `dry_run=True` 只读不写，确认命中数量合理再实跑。
 4. **写标志位前先读原值**。`+0x6E4` 曾因为原值就是 1 而被误判成维修标志。
-5. **UI 改动后要截图确认**。窄窗口会触发 flex 降级，别只看宽屏效果。
+5. **UI 改动后要截图确认**。宽屏是 6 列网格、≤920px 降级为两行布局，两种都要看，别只看宽屏效果。
 6. **提交前做语法检查**：`python -c "import ast; ast.parse(open('server.py',encoding='utf-8').read())"`
 
 ## 必读
