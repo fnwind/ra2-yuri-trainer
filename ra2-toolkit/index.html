@@ -437,38 +437,35 @@ $('btnCfgSave').onclick=async()=>{
   $('cfgModal').style.display='none';
 };
 
-/* ---- 日志自动刷新：只追加新行，不重建整个列表 ---- */
-let logCursor = null;                 // 最后一条的 (时间|内容) 作为游标
-const logKey = l => (typeof l === 'string') ? l : (l.t + '|' + l.m);
+/* ---- 日志：SSE 服务端推送，EventSource 自带断线重连 ---- */
+let lastLogSeq = 0;      // 已渲染的最大序号，用于去重
+let lastBoot = null;     // 服务启动标识：变了说明服务重启过，序号会归 1
 
-function renderRemoteLine(l){
-  if(typeof l === 'string') logLine(l,'h');        // 兼容旧格式
-  else logLine(l.m, 'h', l.t);
-}
-
-async function refreshLog(){
-  let lines;
-  try {
-    lines = (await api('/api/log')).lines || [];
-  } catch(e) {
+function startLogStream(){
+  if(!window.EventSource){
+    logLine('当前浏览器不支持 EventSource，日志将不会自动刷新', 'e');
     return;
   }
-  if(!lines.length) return;
+  const es = new EventSource('/api/events');
 
-  if(logCursor === null){
-    $('log').innerHTML = '';
-    lines.forEach(renderRemoteLine);
-  } else {
-    const idx = lines.findIndex(l => logKey(l) === logCursor);
-    if(idx < 0){
-      // 游标已被后端 200 条窗口滚掉：整体重建
+  es.onmessage = ev => {
+    let d;
+    try { d = JSON.parse(ev.data); } catch(_) { return; }
+    if(!d || typeof d.seq !== 'number') return;
+
+    // 服务重启：序号从头开始，清空后重新接收，避免把新日志当成旧的丢掉
+    if(d.b !== lastBoot){
+      lastBoot = d.b;
+      lastLogSeq = 0;
       $('log').innerHTML = '';
-      lines.forEach(renderRemoteLine);
-    } else {
-      lines.slice(idx + 1).forEach(renderRemoteLine);
     }
-  }
-  logCursor = logKey(lines[lines.length - 1]);
+    if(d.seq <= lastLogSeq) return;    // 重连后服务端会补发，这里过滤重复
+    lastLogSeq = d.seq;
+    logLine(d.m, 'h', d.t);
+  };
+
+  // 连接异常交给浏览器自动重连（EventSource 内建重试机制）
+  es.onerror = () => {};
 }
 
 /* ---- 日志卡片高度：拖动把手调节，记住上次的高度 ---- */
@@ -521,9 +518,8 @@ async function refreshLog(){
   const r=await api('/api/actions');
   actions=r.actions||[]; renderActions();
   await refreshStatus();
-  await refreshLog();
+  startLogStream();                 // 日志走 SSE 推送，不再轮询
   setInterval(refreshStatus,2000);
-  setInterval(refreshLog,1000);
 })();
 </script>
 </body>

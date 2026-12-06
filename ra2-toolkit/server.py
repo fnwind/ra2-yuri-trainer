@@ -10,6 +10,7 @@ RA2 Toolkit —— 本地 Web 后端（动作 + 全局热键版）
 import os
 import json
 import time
+import itertools
 import threading
 import webbrowser
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -546,6 +547,8 @@ class Game:
 
 GAME = Game()
 LOG = []
+_LOG_SEQ = itertools.count(1)          # 日志自增序号，SSE 端用它判断新旧
+BOOT_ID = int(time.time())             # 本次启动标识：服务重启后序号归 1，前端靠它重置
 LOCK_STATE = {}  # action_id -> {"active": bool, "value": int}
 REPAIR_STATE = {"active": False, "last": None, "last_error": None, "ticks": 0}
 REPAIR_STARTED = set()   # 已经记过日志的维修中建筑，避免 tick 每秒刷屏
@@ -553,8 +556,10 @@ REPAIR_STARTED = set()   # 已经记过日志的维修中建筑，避免 tick �
 
 def log(msg):
     """记录一条日志。时间在产生的这一刻就打上，前端直接显示，
-    不能在前端渲染时取 new Date()——那会让历史日志全部变成同一个时间。"""
-    LOG.append({"t": time.strftime("%H:%M:%S"), "m": msg})
+    不能在前端渲染时取 new Date()——那会让历史日志全部变成同一个时间。
+    seq 用于 SSE 去重，b 是本次启动标识（服务重启后前端靠它重置游标）。"""
+    LOG.append({"b": BOOT_ID, "seq": next(_LOG_SEQ),
+                "t": time.strftime("%H:%M:%S"), "m": msg})
     if len(LOG) > 200:
         LOG.pop(0)
 
@@ -705,8 +710,54 @@ def tick_loop():
 # HTTP 路由
 # ---------------------------------------------------------------------------
 class Handler(BaseHTTPRequestHandler):
+    # HTTP/1.1 才能保持长连接，SSE 需要
+    protocol_version = "HTTP/1.1"
+
     def log_message(self, fmt, *args):
         pass
+
+    def _stream_events(self):
+        """SSE：把日志以事件流推给浏览器。
+        - 连上先补发最近 50 条（含 seq / b，前端自行去重）
+        - 之后有新日志立即推出，无新日志时每 15 秒发一次心跳注释保活
+        - 客户端关闭会写失败，这里捕获后正常结束，线程回收
+        """
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache, no-transform")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")   # 防止反向代理缓冲
+        self.end_headers()
+
+        def emit(item):
+            self.wfile.write(
+                ("data: " + json.dumps(item, ensure_ascii=False) + "\n\n").encode("utf-8"))
+
+        last_seq = 0
+        try:
+            for item in LOG[-50:]:
+                emit(item)
+                last_seq = item["seq"]
+            self.wfile.flush()
+
+            idle = 0.0
+            while True:
+                time.sleep(0.2)
+                fresh = [x for x in LOG if x["seq"] > last_seq]
+                if fresh:
+                    for item in fresh:
+                        emit(item)
+                    self.wfile.flush()
+                    last_seq = fresh[-1]["seq"]
+                    idle = 0.0
+                else:
+                    idle += 0.2
+                    if idle >= 15.0:          # 心跳，顺便探测连接是否已断
+                        self.wfile.write(b": ping\n\n")
+                        self.wfile.flush()
+                        idle = 0.0
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass                              # 浏览器关掉标签页 / 刷新，正常退出
 
     def _send(self, data, status=200, content_type="application/json; charset=utf-8"):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8") if isinstance(data, (dict, list)) else str(data).encode("utf-8")
@@ -751,6 +802,8 @@ class Handler(BaseHTTPRequestHandler):
             self._send({"actions": ACTIONS})
         elif path == "/api/log":
             self._send({"lines": LOG[-50:]})
+        elif path == "/api/events":
+            self._stream_events()
         elif path == "/api/debug_repair":
             try:
                 self._send({"objs": GAME.debug_repair_dump()})
