@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-RA2 Toolkit —— 本地 Web 后端（动作 + 全局热键版）
+RA2 Yuri Trainer —— 本地 Web 后端（动作 + 全局热键版）
 
 用 Python 标准库 http.server 提供 HTTP API，配合 hotkeys.py 注册系统级热键。
 零第三方依赖。
@@ -913,7 +913,7 @@ def main():
         threading.Timer(0.8, lambda: webbrowser.open(f"http://127.0.0.1:{port}")).start()
     except Exception:
         pass
-    print(f"RA2 Toolkit 已启动，请访问 http://127.0.0.1:{port}")
+    print(f"RA2 Yuri Trainer 已启动，请访问 http://127.0.0.1:{port}")
     print("按 Ctrl+C 退出")
     try:
         server.serve_forever()

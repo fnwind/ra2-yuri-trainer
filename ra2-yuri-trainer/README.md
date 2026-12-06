@@ -1,6 +1,8 @@
-# RA2 Toolkit — 红警2快捷键场景工具
+# RA2 Yuri Trainer — 红警2尤里的复仇场景工具
 
 针对《红色警戒2：尤里的复仇 1.001》的轻量工具，**纯 Python，零第三方依赖**，不修改游戏文件、不注入 DLL，只在内存中读写。
+
+> 项目名 `ra2-yuri-trainer`（trainer = 游戏修改器）。功能用于本地场景制作与调试；联机使用请自行遵守所在社区的规则。
 
 ## 功能
 
@@ -188,7 +190,7 @@ Type + 0x0A0  int32  MaxHealth        真实血量上限（Strength），不随�
 ## 文件结构
 
 ```
-ra2-toolkit/
+ra2-yuri-trainer/
   memory.py       内存读写核心（含代码段补丁用的改页保护）
   hotkeys.py      Windows 全局热键
   server.py       HTTP 后端 + 动作执行 + 补丁集 + 0.3s tick + SSE 日志流

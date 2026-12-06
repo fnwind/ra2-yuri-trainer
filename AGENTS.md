@@ -1,12 +1,12 @@
 # AGENTS.md
 
-《红色警戒2：尤里的复仇 1.001》的场景制作辅助工具。纯 Python 标准库 + 原生 HTML，**零第三方依赖**，
-不修改游戏文件、不注入 DLL，只在游戏进程内存里读写。
+**RA2 Yuri Trainer**（仓库名 `ra2-yuri-trainer`）—— 《红色警戒2：尤里的复仇 1.001》的场景制作辅助工具。
+纯 Python 标准库 + 原生 HTML，**零第三方依赖**，不修改游戏文件、不注入 DLL，只在游戏进程内存里读写。
 
 ## 跑起来
 
 ```bash
-python ra2-toolkit/server.py     # 或双击 启动工具.bat（需管理员权限）
+python ra2-yuri-trainer/server.py  # 或双击 启动工具.bat（需管理员权限）
 # 浏览器打开 http://127.0.0.1:8777
 ```
 
@@ -17,7 +17,7 @@ python ra2-toolkit/server.py     # 或双击 启动工具.bat（需管理员权�
 ## 目录
 
 ```
-ra2-toolkit/
+ra2-yuri-trainer/
   server.py        HTTP 后端 + 动作执行 + 代码补丁集 + 0.3s tick 循环 + SSE 日志流
   memory.py        Win32 内存读写（含代码段 VirtualProtectEx 改页保护）
   hotkeys.py       全局热键（专用线程 + NULL 句柄 + PostThreadMessageW）

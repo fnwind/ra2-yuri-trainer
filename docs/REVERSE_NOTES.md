@@ -309,7 +309,7 @@ AnimClass 容器里会临时新增对象；对象本身走
 |------|------|
 | `/api/debug_repair` | 返回每个建筑的 `cur / limit`，看上限判断对不对 |
 | `/api/status` | 含 `ba_state`、`repair_active`、`repair_last`、`repair_ticks`（心跳，用来确认 tick 循环没断） |
-| `ra2-toolkit/verify_patch.py` | 离线校验补丁点字节与 `gamemd.exe` 是否一致，**不需要游戏运行** |
+| `ra2-yuri-trainer/verify_patch.py` | 离线校验补丁点字节与 `gamemd.exe` 是否一致，**不需要游戏运行** |
 | dry-run | `repair_all(dry_run=True)` 只统计不写入，验证列表识别是否正确 |
 
 ---
