@@ -46,22 +46,22 @@ CFG_FILE = os.path.join(HERE, "addresses.json")
 #
 # 对象字段：
 #   +0x06C  int32  Health            （当前血量，可写，立即生效）
-#   +0x070  int32  EstimatedHealth   （AI 估算值，会"平滑"跟随 Health，不能当上限用）
-#   +0x544  int32  与 Health 同步的镜像值（同样会跟随缩放）
+#   +0x070  int32  EstimatedHealth   （AI 估算值，会"平滑"跟随 Health，不能当上限）
+#   +0x520  void*  Type              （TechnoTypeClass 指针）
+#   Type+0xa0 int32 MaxHealth        （真实血量上限 Strength，不随当前血量变化）
 #
-# 关键教训：对象里没有固定的"最大血量"，它只存在于 TechnoTypeClass 上。
-# 所以这里用「满血采样」建缓存：只要观察到某对象满血（Health == EstimatedHealth），
-# 就把这个值记为该对象的真实上限，之后只往上修、不往下修。
-# 缓存以 (地址, vtable) 为键，并定期清理已消失的对象，避免地址复用串味。
+# 曾经用「cur == EstimatedHealth 时视为满血」来采样上限，这是错的：
+# EstimatedHealth 是平滑跟随的，残血时两者照样相等，于是把残血值当成上限，
+# 表现出来就是"修了一点但永远修不满"。改为直接读 Type+0xa0 后，残血对象
+# （如 987/1000、215/400）都能正确修满。
 # ---------------------------------------------------------------------------
 HOUSE_LIST_OFFSETS = [0x050, 0x068, 0x080, 0x098, 0x0B0, 0x0C8,
                       0x0E0, 0x0F8, 0x110, 0x128, 0x140]
 HEALTH_OFF = 0x06C
 EST_HEALTH_OFF = 0x070
+OBJ_TYPE_OFF = 0x520
+TYPE_HEALTH_OFF = 0xA0
 HEALTH_MAX_SANE = 1_000_000
-
-# obj_addr -> (vtable, max_hp)
-REPAIR_MAX = {}
 
 # ---------------------------------------------------------------------------
 # 步兵原生回血（等价于占领科技医院）
@@ -74,15 +74,22 @@ REPAIR_MAX = {}
 #     mov eax,[building+0x21C]      ; 所属 HouseClass
 #     add [eax+0x164], ecx
 #
-# 实测结论（对步兵 vtable 0x7EB058）：
-#   - 该字段是持久的，写入后游戏不会清零、不会消耗
-#   - 写 2 时血量 10 → 50 → 90 → 125，约 66 血/秒
-#   - 到对象自己的血量上限就停，由引擎 clamp，不会溢出
-# 所以写一个值就等于"凭空拥有一座医院"，步兵回血走引擎原生逻辑。
-# 注意：它只作用于步兵；车辆和建筑另属不同机制。
+# 步兵池来自 InfantryGainSelfHeal(+0x1564)，车辆池来自 UnitsGainSelfHeal(+0x1568)，
+# 两者都由游戏每帧按「己方带该属性的建筑数量」累加：
+#     add [house+0x164], Type->InfantryGainSelfHeal    ; 医院 → 全部步兵
+#     add [house+0x168], Type->UnitsGainSelfHeal       ; 机械商店 → 全部车辆
+#
+# 实测结论：
+#   - 步兵 vtable 0x7EB058，写 0x164=2 → 血量 10→50→90→125，约每 0.7s +40
+#   - 车辆 vtable 0x7F5C70，写 0x168=1 → 血量 63→68→73，约每 1s +5
+#   - 两个池都持久、不被消耗，到对象上限就停，由引擎 clamp
+#
+# 所以写 1 就等于「拥有 1 座科技医院 / 1 座科技机械商店」，速率与原生完全一致。
+# 档位大于 1 相当于多座同类建筑叠加（游戏本身就支持叠加）。
 # ---------------------------------------------------------------------------
-HEAL_POOL_OFF = 0x164
-HEAL_POOL_BY_RATE = {1.0: 1000, 0.25: 8, 0.1: 3, 0.05: 1}
+HEAL_POOL_OFF = 0x164        # 步兵
+VEHICLE_POOL_OFF = 0x168     # 车辆
+HEAL_POOL_BY_RATE = {1.0: 1000, 0.25: 3, 0.1: 1, 0.05: 1}
 
 # ---------------------------------------------------------------------------
 # 「随处建造」补丁集
@@ -242,17 +249,17 @@ class Game:
     def disconnect(self):
         with self.lock:
             if self.pm and self.connected():
-                # 断开前把步兵回血池清零，避免工具关了游戏里还在回血
+                # 断开前把步兵/车辆回血池清零，避免工具关了游戏里还在回血
                 try:
                     house = self.pm.read_u32(self.base + 0x683D4C)
                     if house:
                         self.pm.write_u32(house + HEAL_POOL_OFF, 0)
+                        self.pm.write_u32(house + VEHICLE_POOL_OFF, 0)
                 except Exception:
                     pass
             if self.pm:
                 self.pm.close()
             self.pm = self.base = self.pid = self.name = None
-            REPAIR_MAX.clear()      # 换进程后地址全部失效，缓存作废
             return {"ok": True, "msg": "已断开"}
 
     def connected(self):
@@ -392,28 +399,32 @@ class Game:
         return done, len(units)
 
     def set_heal_pool(self, value):
-        """设置步兵回血池（等价于占领科技医院）。0 = 关闭。"""
+        """同时设置步兵池与车辆池。1 = 1 座科技医院 / 1 座科技机械商店，0 = 关闭。"""
         with self.lock:
             if not self.connected():
                 return
             house = self.pm.read_u32(self.base + 0x683D4C)
             if house:
-                self.pm.write_u32(house + HEAL_POOL_OFF, int(value))
+                v = int(value)
+                self.pm.write_u32(house + HEAL_POOL_OFF, v)
+                self.pm.write_u32(house + VEHICLE_POOL_OFF, v)
 
     def get_heal_pool(self):
         with self.lock:
             if not self.connected():
                 return None
             house = self.pm.read_u32(self.base + 0x683D4C)
-            return self.pm.read_u32(house + HEAL_POOL_OFF) if house else None
+            if not house:
+                return None
+            return {"infantry": self.pm.read_u32(house + HEAL_POOL_OFF),
+                    "vehicle": self.pm.read_u32(house + VEHICLE_POOL_OFF)}
 
     def repair_all(self, dry_run=False, rate=0.1):
-        """把己方所有 Techno 的当前血量往它自己的上限推进。
-        上限靠「满血采样」建立：满血时 Health == EstimatedHealth == 真实上限。
+        """把己方所有 Techno 的当前血量往真实上限推进。
+        上限直接取自 Type+0xa0（Strength），残血对象也能正确修满。
         rate = 每秒恢复最大血量的比例（1.0 表示直接写满）。
         返回 (处理数, 扫描数, 命中列表数)。"""
         fixed = scanned = lists_ok = 0
-        seen = set()
         with self.lock:
             if not self.connected():
                 raise RuntimeError("未连接游戏")
@@ -433,17 +444,18 @@ class Game:
                 except Exception:
                     continue
                 ptrs = [int.from_bytes(arr[i:i + 4], "little") for i in range(0, cnt * 4, 4)]
-                # 抽样校验：确认这确实是 Techno 列表，不是别的结构
+                # 抽样校验：确认这确实是 Techno 列表，并跳过指针垃圾
                 ok = 0
                 for p in ptrs[:4]:
                     if not (0x00100000 <= p <= 0x7FFFFFFF):
                         continue
                     try:
+                        tp = self.pm.read_u32(p + OBJ_TYPE_OFF)
+                        mx = self.pm.read_u32(tp + TYPE_HEALTH_OFF)
                         cur = self.pm.read_u32(p + HEALTH_OFF)
-                        est = self.pm.read_u32(p + EST_HEALTH_OFF)
                     except Exception:
                         continue
-                    if 0 < est <= HEALTH_MAX_SANE and 0 <= cur <= est:
+                    if 0 < mx <= HEALTH_MAX_SANE and 0 <= cur <= mx:
                         ok += 1
                 if ok == 0:
                     continue        # 不是 Techno 列表，跳过（避免误写）
@@ -452,24 +464,14 @@ class Game:
                     if not (0x00100000 <= p <= 0x7FFFFFFF):
                         continue
                     try:
-                        blob = self.pm.read_bytes(p + HEALTH_OFF, 8)
-                        cur = int.from_bytes(blob[0:4], "little")
-                        est = int.from_bytes(blob[4:8], "little")
-                        vt = self.pm.read_u32(p)
+                        cur = self.pm.read_u32(p + HEALTH_OFF)
+                        tp = self.pm.read_u32(p + OBJ_TYPE_OFF)
+                        limit = self.pm.read_u32(tp + TYPE_HEALTH_OFF)
                     except Exception:
                         continue
                     scanned += 1
-                    seen.add(p)
-                    if not (0 < est <= HEALTH_MAX_SANE):
+                    if not (0 < limit <= HEALTH_MAX_SANE):
                         continue
-                    # 满血采样：此时 est 就是真实上限
-                    prev = REPAIR_MAX.get(p)
-                    if cur == est and (prev is None or prev[0] != vt or est > prev[1]):
-                        REPAIR_MAX[p] = (vt, est)
-                        prev = (vt, est)
-                    if prev is None or prev[0] != vt:
-                        continue        # 还没采到上限，先不动
-                    limit = prev[1]
                     if cur >= limit:
                         continue
                     # 渐进回血：rate = 每秒恢复最大血量的比例，tick 间隔 0.3s
@@ -484,14 +486,10 @@ class Game:
                         except Exception:
                             continue
                     fixed += 1
-        # 清理已消失的对象，防止地址被复用后沿用旧上限
-        for addr in list(REPAIR_MAX):
-            if addr not in seen:
-                REPAIR_MAX.pop(addr, None)
         return fixed, scanned, lists_ok
 
     def debug_repair_dump(self):
-        """诊断：返回本进程视角下每个对象的血量与已采样上限。"""
+        """诊断：返回本进程视角下每个对象的血量与真实上限。"""
         out = []
         with self.lock:
             if not self.connected():
@@ -509,14 +507,13 @@ class Game:
                     try:
                         p = self.pm.read_u32(items + i * 4)
                         cur = self.pm.read_u32(p + HEALTH_OFF)
-                        est = self.pm.read_u32(p + EST_HEALTH_OFF)
+                        tp = self.pm.read_u32(p + OBJ_TYPE_OFF)
+                        limit = self.pm.read_u32(tp + TYPE_HEALTH_OFF)
                     except Exception:
                         continue
-                    if 0 < est <= HEALTH_MAX_SANE:
-                        m = REPAIR_MAX.get(p)
+                    if 0 < limit <= HEALTH_MAX_SANE:
                         out.append({"list": hex(off), "addr": f"0x{p:08X}",
-                                    "cur": cur, "est": est,
-                                    "limit": m[1] if m else None})
+                                    "cur": cur, "limit": limit})
         return out
 
     def set_cfg(self, new_cfg):
@@ -595,15 +592,16 @@ def execute_action(action):
                 GAME.set_heal_pool(0)
                 return True, f"{name}: 已关闭"
             rate = repair_rate_of(action)
-            pool = HEAL_POOL_BY_RATE.get(rate, 3)
+            pool = HEAL_POOL_BY_RATE.get(rate, 1)
             GAME.set_heal_pool(pool)
             fixed, scanned, lists_ok = GAME.repair_all(rate=rate)
             REPAIR_STATE["last"] = (fixed, scanned, lists_ok)
             if scanned == 0:
                 return False, (f"{name}: 未找到己方对象（可能还没进入对局，"
                                f"或对象列表尚未建立）")
-            return True, (f"{name}: 已开启 · 步兵由引擎回血（池={pool}），"
-                          f"其余 {scanned} 个对象按 {rate_desc(rate)} 补血，"
+            speed = "原生速率（1 座医院 + 1 座机械商店）" if pool == 1 else f"{pool} 倍原生速率"
+            return True, (f"{name}: 已开启 · 步兵/车辆按{speed}回血，"
+                          f"{scanned} 个建筑按 {rate_desc(rate)} 补血，"
                           f"本轮回血 {fixed} 个")
         else:
             return False, f"{name}: 未知类型 {typ}"
@@ -678,7 +676,7 @@ def tick_loop():
             if REPAIR_STATE.get("active"):
                 rate = repair_rate_of()
                 # 每轮续写一次回血池：换局/换玩家后 house 指针会变，续写保证一直有效
-                GAME.set_heal_pool(HEAL_POOL_BY_RATE.get(rate, 3))
+                GAME.set_heal_pool(HEAL_POOL_BY_RATE.get(rate, 1))
                 fixed, scanned, lists_ok = GAME.repair_all(rate=rate)
                 REPAIR_STATE["last"] = (fixed, scanned, lists_ok)
                 REPAIR_STATE["last_error"] = None

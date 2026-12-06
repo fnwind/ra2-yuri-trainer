@@ -59,8 +59,6 @@
       "win": false,
       "key": 0
     },
-    "options": {
-      "rate": 0.1
-    }
+    "options": {}
   }
 ]
