@@ -37,6 +37,33 @@ DEFAULT_CFG = {
 CFG_FILE = os.path.join(HERE, "addresses.json")
 
 # ---------------------------------------------------------------------------
+# 自动维修：己方所有 Techno（建筑/车辆/步兵/飞机）血量写满
+#
+# HouseClass 里有一排 DynamicVectorClass（vtable + Items + Count + Capacity，
+# 每个占 0x18）：house + 0x050、0x068 …… 0x140 共 11 个。
+# 逐个校验后再处理——只有元素满足 0 < Health <= EstimatedHealth <= 1e6 才当作
+# Techno 列表，否则跳过（house+0x254 那个列表就不是，硬写会破坏内存）。
+#
+# 对象字段：
+#   +0x06C  int32  Health            （当前血量，可写，立即生效）
+#   +0x070  int32  EstimatedHealth   （AI 估算值，会"平滑"跟随 Health，不能当上限用）
+#   +0x544  int32  与 Health 同步的镜像值（同样会跟随缩放）
+#
+# 关键教训：对象里没有固定的"最大血量"，它只存在于 TechnoTypeClass 上。
+# 所以这里用「满血采样」建缓存：只要观察到某对象满血（Health == EstimatedHealth），
+# 就把这个值记为该对象的真实上限，之后只往上修、不往下修。
+# 缓存以 (地址, vtable) 为键，并定期清理已消失的对象，避免地址复用串味。
+# ---------------------------------------------------------------------------
+HOUSE_LIST_OFFSETS = [0x050, 0x068, 0x080, 0x098, 0x0B0, 0x0C8,
+                      0x0E0, 0x0F8, 0x110, 0x128, 0x140]
+HEALTH_OFF = 0x06C
+EST_HEALTH_OFF = 0x070
+HEALTH_MAX_SANE = 1_000_000
+
+# obj_addr -> (vtable, max_hp)
+REPAIR_MAX = {}
+
+# ---------------------------------------------------------------------------
 # 「随处建造」补丁集
 #
 #  1) 基地范围（主补丁）—— 决定"光标所在格能不能放"，改无条件跳转：
@@ -71,6 +98,7 @@ FIXED_HOTKEYS = {
     "money":         {"ctrl": False, "alt": True, "shift": False, "win": False, "key": 0x4D},
     "veterancy":     {"ctrl": False, "alt": True, "shift": False, "win": False, "key": 0x53},
     "buildanywhere": {"ctrl": False, "alt": False, "shift": False, "win": False, "key": 0},
+    "repair":        {"ctrl": False, "alt": False, "shift": False, "win": False, "key": 0},
 }
 
 # ---------------------------------------------------------------------------
@@ -103,6 +131,15 @@ DEFAULT_ACTIONS = [
         "enabled": True,
         "value": 0,
         "hotkey": dict(FIXED_HOTKEYS["buildanywhere"]),
+        "options": {},
+    },
+    {
+        "id": "repair",
+        "name": "自动维修",
+        "type": "repair",
+        "enabled": True,
+        "value": 0,
+        "hotkey": dict(FIXED_HOTKEYS["repair"]),
         "options": {},
     },
 ]
@@ -186,6 +223,7 @@ class Game:
             if self.pm:
                 self.pm.close()
             self.pm = self.base = self.pid = self.name = None
+            REPAIR_MAX.clear()      # 换进程后地址全部失效，缓存作废
             return {"ok": True, "msg": "已断开"}
 
     def connected(self):
@@ -194,8 +232,12 @@ class Game:
     def status(self):
         if self.connected():
             return {"connected": True, "name": self.name, "pid": self.pid,
-                    "base": f"0x{self.base:08X}", "ba_state": self.ba_state()}
-        return {"connected": False, "ba_state": None}
+                    "base": f"0x{self.base:08X}", "ba_state": self.ba_state(),
+                    "repair_active": bool(REPAIR_STATE.get("active")),
+                    "repair_last": REPAIR_STATE.get("last"),
+                    "repair_error": REPAIR_STATE.get("last_error"),
+                    "repair_ticks": REPAIR_STATE.get("ticks")}
+        return {"connected": False, "ba_state": None, "repair_active": False}
 
     def _money_addr(self):
         ptr_addr = self.base + self.cfg["money_pointer_offset"]
@@ -320,6 +362,111 @@ class Game:
                     pass
         return done, len(units)
 
+    def repair_all(self, dry_run=False):
+        """把己方所有 Techno 的当前血量写到它自己的上限。
+        上限靠「满血采样」建立：满血时 Health == EstimatedHealth == 真实上限。
+        返回 (修复数, 扫描数, 命中列表数)。"""
+        fixed = scanned = lists_ok = 0
+        seen = set()
+        with self.lock:
+            if not self.connected():
+                raise RuntimeError("未连接游戏")
+            house = self.pm.read_u32(self.base + 0x683D4C)
+            if not house:
+                raise RuntimeError("玩家指针为 0（可能未进入对局）")
+            for off in HOUSE_LIST_OFFSETS:
+                try:
+                    items = self.pm.read_u32(house + off + 4)
+                    cnt = self.pm.read_u32(house + off + 8)
+                except Exception:
+                    continue
+                if not (0x00100000 <= items <= 0x7FFFFFFF) or not (1 <= cnt <= 3000):
+                    continue
+                try:
+                    arr = self.pm.read_bytes(items, cnt * 4)
+                except Exception:
+                    continue
+                ptrs = [int.from_bytes(arr[i:i + 4], "little") for i in range(0, cnt * 4, 4)]
+                # 抽样校验：确认这确实是 Techno 列表，不是别的结构
+                ok = 0
+                for p in ptrs[:4]:
+                    if not (0x00100000 <= p <= 0x7FFFFFFF):
+                        continue
+                    try:
+                        cur = self.pm.read_u32(p + HEALTH_OFF)
+                        est = self.pm.read_u32(p + EST_HEALTH_OFF)
+                    except Exception:
+                        continue
+                    if 0 < est <= HEALTH_MAX_SANE and 0 <= cur <= est:
+                        ok += 1
+                if ok == 0:
+                    continue        # 不是 Techno 列表，跳过（避免误写）
+                lists_ok += 1
+                for p in ptrs:
+                    if not (0x00100000 <= p <= 0x7FFFFFFF):
+                        continue
+                    try:
+                        blob = self.pm.read_bytes(p + HEALTH_OFF, 8)
+                        cur = int.from_bytes(blob[0:4], "little")
+                        est = int.from_bytes(blob[4:8], "little")
+                        vt = self.pm.read_u32(p)
+                    except Exception:
+                        continue
+                    scanned += 1
+                    seen.add(p)
+                    if not (0 < est <= HEALTH_MAX_SANE):
+                        continue
+                    # 满血采样：此时 est 就是真实上限
+                    prev = REPAIR_MAX.get(p)
+                    if cur == est and (prev is None or prev[0] != vt or est > prev[1]):
+                        REPAIR_MAX[p] = (vt, est)
+                        prev = (vt, est)
+                    if prev is None or prev[0] != vt:
+                        continue        # 还没采到上限，先不动
+                    limit = prev[1]
+                    if cur >= limit:
+                        continue
+                    if not dry_run:
+                        try:
+                            self.pm.write_u32(p + HEALTH_OFF, limit)
+                        except Exception:
+                            continue
+                    fixed += 1
+        # 清理已消失的对象，防止地址被复用后沿用旧上限
+        for addr in list(REPAIR_MAX):
+            if addr not in seen:
+                REPAIR_MAX.pop(addr, None)
+        return fixed, scanned, lists_ok
+
+    def debug_repair_dump(self):
+        """诊断：返回本进程视角下每个对象的血量与已采样上限。"""
+        out = []
+        with self.lock:
+            if not self.connected():
+                raise RuntimeError("未连接")
+            house = self.pm.read_u32(self.base + 0x683D4C)
+            for off in HOUSE_LIST_OFFSETS:
+                try:
+                    items = self.pm.read_u32(house + off + 4)
+                    cnt = self.pm.read_u32(house + off + 8)
+                except Exception:
+                    continue
+                if not (0x00100000 <= items <= 0x7FFFFFFF) or not (1 <= cnt <= 3000):
+                    continue
+                for i in range(cnt):
+                    try:
+                        p = self.pm.read_u32(items + i * 4)
+                        cur = self.pm.read_u32(p + HEALTH_OFF)
+                        est = self.pm.read_u32(p + EST_HEALTH_OFF)
+                    except Exception:
+                        continue
+                    if 0 < est <= HEALTH_MAX_SANE:
+                        m = REPAIR_MAX.get(p)
+                        out.append({"list": hex(off), "addr": f"0x{p:08X}",
+                                    "cur": cur, "est": est,
+                                    "limit": m[1] if m else None})
+        return out
+
     def set_cfg(self, new_cfg):
         for k in self.cfg:
             if k in new_cfg and k.endswith("offset"):
@@ -337,6 +484,7 @@ class Game:
 GAME = Game()
 LOG = []
 LOCK_STATE = {}  # action_id -> {"active": bool, "value": int}
+REPAIR_STATE = {"active": False, "last": None, "last_error": None, "ticks": 0}
 
 
 def log(msg):
@@ -369,6 +517,18 @@ def execute_action(action):
             on = bool(int(value))
             note = GAME.patch_build_anywhere(on)
             return True, f"{name}: {'已开启' if on else '已关闭'}（{note}）"
+        elif typ == "repair":
+            on = bool(int(value))
+            REPAIR_STATE["active"] = on
+            if not on:
+                return True, f"{name}: 已关闭"
+            fixed, scanned, lists_ok = GAME.repair_all()
+            REPAIR_STATE["last"] = (fixed, scanned, lists_ok)
+            if scanned == 0:
+                return False, (f"{name}: 未找到己方对象（可能还没进入对局，"
+                               f"或对象列表尚未建立）")
+            return True, (f"{name}: 已开启 · 扫描 {scanned} 个对象，"
+                          f"本轮修复 {fixed} 个（命中 {lists_ok} 个列表）")
         else:
             return False, f"{name}: 未知类型 {typ}"
     except Exception as e:
@@ -426,17 +586,29 @@ def register_hotkeys():
 
 
 
-def lock_loop():
-    """每 0.3 秒把开启锁定的动作写回游戏。"""
-    if GAME.connected():
-        for action_id, st in list(LOCK_STATE.items()):
-            if not st.get("active"):
-                continue
-            try:
-                GAME.write_money(st["value"])
-            except Exception:
-                pass
-    threading.Timer(0.3, lock_loop).start()
+def tick_loop():
+    """每 0.3 秒：把锁定金钱写回 + 自动维修己方对象。
+    整体 try 包裹 + finally 重排定时器，避免任何异常打断循环链。"""
+    try:
+        REPAIR_STATE["ticks"] += 1
+        if GAME.connected():
+            for action_id, st in list(LOCK_STATE.items()):
+                if not st.get("active"):
+                    continue
+                try:
+                    GAME.write_money(st["value"])
+                except Exception:
+                    pass
+            if REPAIR_STATE.get("active"):
+                fixed, scanned, lists_ok = GAME.repair_all()
+                REPAIR_STATE["last"] = (fixed, scanned, lists_ok)
+                REPAIR_STATE["last_error"] = None
+                if fixed:
+                    log(f"[维修] 自动修复 {fixed} 个对象（扫描 {scanned}）")
+    except Exception as e:
+        REPAIR_STATE["last_error"] = f"{type(e).__name__}: {e}"
+    finally:
+        threading.Timer(0.3, tick_loop).start()
 
 
 # ---------------------------------------------------------------------------
@@ -489,6 +661,11 @@ class Handler(BaseHTTPRequestHandler):
             self._send({"actions": ACTIONS})
         elif path == "/api/log":
             self._send({"lines": LOG[-50:]})
+        elif path == "/api/debug_repair":
+            try:
+                self._send({"objs": GAME.debug_repair_dump()})
+            except Exception as e:
+                self._send({"ok": False, "msg": str(e)})
         elif path == "/api/config":
             self._send(GAME.get_cfg())
         else:
@@ -506,13 +683,14 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/connect":
                 r = GAME.connect()
-                # 连上后若配置里「随处建造」是开启状态，重新打上补丁
+                # 连上后把「自带状态」的开关型动作重新应用一遍
                 if r.get("ok"):
-                    ba = next((a for a in ACTIONS if a.get("type") == "buildanywhere"), None)
-                    if ba and ba.get("enabled", True) and int(ba.get("value", 0)):
-                        ok, msg = execute_action(ba)
-                        if not ok:
-                            log(f"[自动应用] {msg}")
+                    for typ in ("buildanywhere", "repair"):
+                        a = next((x for x in ACTIONS if x.get("type") == typ), None)
+                        if a and a.get("enabled", True) and int(a.get("value", 0)):
+                            ok2, msg2 = execute_action(a)
+                            if not ok2:
+                                log(f"[自动应用] {msg2}")
             elif path == "/api/disconnect":
                 r = GAME.disconnect()
             elif path == "/api/action":
@@ -523,8 +701,8 @@ class Handler(BaseHTTPRequestHandler):
                     ok, msg = execute_action(action)
                     r = {"ok": ok, "msg": msg}
                     log(f"[手动] {msg}")
-                    # 自带状态的开关型动作（随处建造）：立刻落盘，保证重连后能自动复现
-                    if ok and action.get("type") == "buildanywhere":
+                    # 自带状态的开关型动作：立刻落盘，保证重连后能自动复现
+                    if ok and action.get("type") in ("buildanywhere", "repair"):
                         for a in ACTIONS:
                             if a.get("id") == action.get("id"):
                                 a["value"] = int(action.get("value", 0))
@@ -581,7 +759,7 @@ def main():
     register_hotkeys()
     log(f"已注册 {len(HK._registered)} 个全局热键")
 
-    threading.Timer(0.3, lock_loop).start()
+    threading.Timer(0.3, tick_loop).start()
 
     port = 8777
     log(f"服务启动: http://127.0.0.1:{port}")

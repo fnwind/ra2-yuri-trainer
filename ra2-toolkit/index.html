@@ -182,7 +182,7 @@ function hkText(hk){
   return p.join('+');
 }
 
-const TYPE_LABEL = {money:'资源', veterancy:'单位星级', buildanywhere:'建筑放置'};
+const TYPE_LABEL = {money:'资源', veterancy:'单位星级', buildanywhere:'建筑放置', repair:'血量维护'};
 const STAR_OPTIONS = [[0,'无星'],[1,'1 星老兵'],[2,'3 星精英']];
 
 function renderActions(){
@@ -201,6 +201,8 @@ function renderActions(){
         `<option value="${v}"${Number(a.value)===v?' selected':''}>${t}</option>`).join('');
       paramHtml = `<div class="field"><label>星级</label>
         <select data-i="${i}" data-f="value">${opts}</select></div>`;
+    } else if(a.type==='repair'){
+      paramHtml = '<span class="hint">己方全部</span>';
     }
 
     /* ---- 扩展列 ---- */
@@ -213,15 +215,20 @@ function renderActions(){
       extraHtml = `<label class="switch" title="开关立即生效，无需保存">
         <input type="checkbox" data-i="${i}" data-f="ba" ${Number(a.value)?'checked':''}>
         <span class="track"></span><span>开启</span></label>`;
+    } else if(a.type==='repair'){
+      extraHtml = `<label class="switch" title="开启后持续把己方单位与建筑的血量写满">
+        <input type="checkbox" data-i="${i}" data-f="repair" ${Number(a.value)?'checked':''}>
+        <span class="track"></span><span>开启</span></label>`;
     }
 
-    /* ---- 启用列：随处建造自带状态开关，不再重复 ---- */
-    const enableHtml = a.type==='buildanywhere'
+    /* ---- 启用列：开关型动作自带状态开关，不再重复 ---- */
+    const isToggleType = (a.type==='buildanywhere' || a.type==='repair');
+    const enableHtml = isToggleType
       ? '<span></span>'
       : `<label class="switch"><input type="checkbox" data-i="${i}" data-f="enabled" ${a.enabled?'checked':''}>
            <span class="track"></span><span>启用</span></label>`;
 
-    const runHtml = a.type==='buildanywhere'
+    const runHtml = isToggleType
       ? '<span></span>'
       : `<button class="primary" data-run="${i}">执行</button>`;
 
@@ -262,8 +269,8 @@ function renderActions(){
         el.closest('.action-card').classList.toggle('disabled', !el.checked);
         await pushUpdate(i);
       }
-      else if(f==='ba'){
-        // 开关型：直接执行（写内存补丁）
+      else if(f==='ba' || f==='repair'){
+        // 开关型：直接执行（写内存补丁 / 启动维修循环）
         const want = el.checked ? 1 : 0;
         actions[i].value = want;
         const r = await api('/api/action',{action:actions[i]});

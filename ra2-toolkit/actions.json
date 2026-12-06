@@ -45,5 +45,20 @@
       "key": 0
     },
     "options": {}
+  },
+  {
+    "id": "repair",
+    "name": "自动维修",
+    "type": "repair",
+    "enabled": true,
+    "value": 1,
+    "hotkey": {
+      "ctrl": false,
+      "alt": false,
+      "shift": false,
+      "win": false,
+      "key": 0
+    },
+    "options": {}
   }
 ]
