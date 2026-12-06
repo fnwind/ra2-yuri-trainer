@@ -34,7 +34,7 @@
 ## 技术原理
 
 > 只想知道怎么用，看上面就够了。要改代码或继续逆向，先读仓库根目录的
-> [`docs/REVERSE_NOTES.md`](../docs/REVERSE_NOTES.md) —— 里面有完整的定位方法、
+> [`docs/REVERSE_NOTES.md`](docs/REVERSE_NOTES.md) —— 里面有完整的定位方法、
 > 已验证的偏移表，以及**排除过的错误路径**（能省掉大量重复试错）。
 
 ### 资金 / 星级（纯数据读写）
