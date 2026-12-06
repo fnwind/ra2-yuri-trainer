@@ -1,0 +1,15 @@
+{
+  "process_names": [
+    "gamemd.exe",
+    "ra2md.exe",
+    "yuri.exe"
+  ],
+  "module": "gamemd.exe",
+  "money_pointer_offset": 6831436,
+  "money_value_offset": 780,
+  "speed_offset": 6876636,
+  "win_offset": 6831433,
+  "sel_list_offset": 6876348,
+  "sel_count_offset": 6876360,
+  "veterancy_offset": 336
+}

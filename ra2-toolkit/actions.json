@@ -1,0 +1,49 @@
+[
+  {
+    "id": "money",
+    "name": "修改金钱",
+    "type": "money",
+    "enabled": true,
+    "value": 50000,
+    "hotkey": {
+      "ctrl": false,
+      "alt": true,
+      "shift": false,
+      "win": false,
+      "key": 77
+    },
+    "options": {
+      "lock": false
+    }
+  },
+  {
+    "id": "veterancy",
+    "name": "选中单位 → 设置星级",
+    "type": "veterancy",
+    "enabled": true,
+    "value": 2,
+    "hotkey": {
+      "ctrl": false,
+      "alt": true,
+      "shift": false,
+      "win": false,
+      "key": 83
+    },
+    "options": {}
+  },
+  {
+    "id": "buildanywhere",
+    "name": "随处建造",
+    "type": "buildanywhere",
+    "enabled": true,
+    "value": 1,
+    "hotkey": {
+      "ctrl": false,
+      "alt": false,
+      "shift": false,
+      "win": false,
+      "key": 0
+    },
+    "options": {}
+  }
+]
