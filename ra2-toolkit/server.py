@@ -64,6 +64,27 @@ HEALTH_MAX_SANE = 1_000_000
 REPAIR_MAX = {}
 
 # ---------------------------------------------------------------------------
+# 步兵原生回血（等价于占领科技医院）
+#
+# 游戏每帧遍历己方建筑，把带医院属性的建筑的 InfantryGainSelfHeal 累加进
+# HouseClass+0x164：
+#     mov eax,[building+0x520]      ; Type
+#     mov ecx,[eax+0x1564]          ; Type->InfantryGainSelfHeal
+#     test ecx,ecx / jz
+#     mov eax,[building+0x21C]      ; 所属 HouseClass
+#     add [eax+0x164], ecx
+#
+# 实测结论（对步兵 vtable 0x7EB058）：
+#   - 该字段是持久的，写入后游戏不会清零、不会消耗
+#   - 写 2 时血量 10 → 50 → 90 → 125，约 66 血/秒
+#   - 到对象自己的血量上限就停，由引擎 clamp，不会溢出
+# 所以写一个值就等于"凭空拥有一座医院"，步兵回血走引擎原生逻辑。
+# 注意：它只作用于步兵；车辆和建筑另属不同机制。
+# ---------------------------------------------------------------------------
+HEAL_POOL_OFF = 0x164
+HEAL_POOL_BY_RATE = {1.0: 1000, 0.25: 8, 0.1: 3, 0.05: 1}
+
+# ---------------------------------------------------------------------------
 # 「随处建造」补丁集
 #
 #  1) 基地范围（主补丁）—— 决定"光标所在格能不能放"，改无条件跳转：
@@ -140,7 +161,7 @@ DEFAULT_ACTIONS = [
         "enabled": True,
         "value": 0,
         "hotkey": dict(FIXED_HOTKEYS["repair"]),
-        "options": {},
+        "options": {"rate": 0.1},
     },
 ]
 ACTIONS_FILE = os.path.join(HERE, "actions.json")
@@ -220,6 +241,14 @@ class Game:
 
     def disconnect(self):
         with self.lock:
+            if self.pm and self.connected():
+                # 断开前把步兵回血池清零，避免工具关了游戏里还在回血
+                try:
+                    house = self.pm.read_u32(self.base + 0x683D4C)
+                    if house:
+                        self.pm.write_u32(house + HEAL_POOL_OFF, 0)
+                except Exception:
+                    pass
             if self.pm:
                 self.pm.close()
             self.pm = self.base = self.pid = self.name = None
@@ -362,10 +391,27 @@ class Game:
                     pass
         return done, len(units)
 
-    def repair_all(self, dry_run=False):
-        """把己方所有 Techno 的当前血量写到它自己的上限。
+    def set_heal_pool(self, value):
+        """设置步兵回血池（等价于占领科技医院）。0 = 关闭。"""
+        with self.lock:
+            if not self.connected():
+                return
+            house = self.pm.read_u32(self.base + 0x683D4C)
+            if house:
+                self.pm.write_u32(house + HEAL_POOL_OFF, int(value))
+
+    def get_heal_pool(self):
+        with self.lock:
+            if not self.connected():
+                return None
+            house = self.pm.read_u32(self.base + 0x683D4C)
+            return self.pm.read_u32(house + HEAL_POOL_OFF) if house else None
+
+    def repair_all(self, dry_run=False, rate=0.1):
+        """把己方所有 Techno 的当前血量往它自己的上限推进。
         上限靠「满血采样」建立：满血时 Health == EstimatedHealth == 真实上限。
-        返回 (修复数, 扫描数, 命中列表数)。"""
+        rate = 每秒恢复最大血量的比例（1.0 表示直接写满）。
+        返回 (处理数, 扫描数, 命中列表数)。"""
         fixed = scanned = lists_ok = 0
         seen = set()
         with self.lock:
@@ -426,9 +472,15 @@ class Game:
                     limit = prev[1]
                     if cur >= limit:
                         continue
+                    # 渐进回血：rate = 每秒恢复最大血量的比例，tick 间隔 0.3s
+                    if rate >= 1.0:
+                        new_cur = limit
+                    else:
+                        step = max(1, int(limit * rate * 0.3))
+                        new_cur = min(limit, cur + step)
                     if not dry_run:
                         try:
-                            self.pm.write_u32(p + HEALTH_OFF, limit)
+                            self.pm.write_u32(p + HEALTH_OFF, new_cur)
                         except Exception:
                             continue
                     fixed += 1
@@ -493,6 +545,25 @@ def log(msg):
         LOG.pop(0)
 
 
+# 回血速度档位：值 = 每秒恢复最大血量的比例
+REPAIR_RATES = {1.0: "瞬间", 0.25: "快速", 0.1: "标准", 0.05: "缓慢"}
+
+
+def rate_desc(rate):
+    return REPAIR_RATES.get(round(rate, 3), f"{rate:.0%}/秒")
+
+
+def repair_rate_of(action=None):
+    if action is None:
+        action = next((x for x in ACTIONS if x.get("type") == "repair"), None)
+    if not action:
+        return 0.1
+    try:
+        return float(action.get("options", {}).get("rate", 0.1))
+    except (TypeError, ValueError):
+        return 0.1
+
+
 # ---------------------------------------------------------------------------
 # 动作执行
 # ---------------------------------------------------------------------------
@@ -521,14 +592,19 @@ def execute_action(action):
             on = bool(int(value))
             REPAIR_STATE["active"] = on
             if not on:
+                GAME.set_heal_pool(0)
                 return True, f"{name}: 已关闭"
-            fixed, scanned, lists_ok = GAME.repair_all()
+            rate = repair_rate_of(action)
+            pool = HEAL_POOL_BY_RATE.get(rate, 3)
+            GAME.set_heal_pool(pool)
+            fixed, scanned, lists_ok = GAME.repair_all(rate=rate)
             REPAIR_STATE["last"] = (fixed, scanned, lists_ok)
             if scanned == 0:
                 return False, (f"{name}: 未找到己方对象（可能还没进入对局，"
                                f"或对象列表尚未建立）")
-            return True, (f"{name}: 已开启 · 扫描 {scanned} 个对象，"
-                          f"本轮修复 {fixed} 个（命中 {lists_ok} 个列表）")
+            return True, (f"{name}: 已开启 · 步兵由引擎回血（池={pool}），"
+                          f"其余 {scanned} 个对象按 {rate_desc(rate)} 补血，"
+                          f"本轮回血 {fixed} 个")
         else:
             return False, f"{name}: 未知类型 {typ}"
     except Exception as e:
@@ -600,11 +676,14 @@ def tick_loop():
                 except Exception:
                     pass
             if REPAIR_STATE.get("active"):
-                fixed, scanned, lists_ok = GAME.repair_all()
+                rate = repair_rate_of()
+                # 每轮续写一次回血池：换局/换玩家后 house 指针会变，续写保证一直有效
+                GAME.set_heal_pool(HEAL_POOL_BY_RATE.get(rate, 3))
+                fixed, scanned, lists_ok = GAME.repair_all(rate=rate)
                 REPAIR_STATE["last"] = (fixed, scanned, lists_ok)
                 REPAIR_STATE["last_error"] = None
                 if fixed:
-                    log(f"[维修] 自动修复 {fixed} 个对象（扫描 {scanned}）")
+                    log(f"[维修] 回血 {fixed} 个对象（扫描 {scanned}）")
     except Exception as e:
         REPAIR_STATE["last_error"] = f"{type(e).__name__}: {e}"
     finally:

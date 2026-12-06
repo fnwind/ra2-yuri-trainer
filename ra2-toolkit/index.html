@@ -184,6 +184,8 @@ function hkText(hk){
 
 const TYPE_LABEL = {money:'资源', veterancy:'单位星级', buildanywhere:'建筑放置', repair:'血量维护'};
 const STAR_OPTIONS = [[0,'无星'],[1,'1 星老兵'],[2,'3 星精英']];
+// 回血速度：值为每秒恢复最大血量的比例
+const RATE_OPTIONS = [[1,'瞬间'],[0.25,'快速'],[0.1,'标准'],[0.05,'缓慢']];
 
 function renderActions(){
   const box=$('actionList'); box.innerHTML='';
@@ -202,7 +204,11 @@ function renderActions(){
       paramHtml = `<div class="field"><label>星级</label>
         <select data-i="${i}" data-f="value">${opts}</select></div>`;
     } else if(a.type==='repair'){
-      paramHtml = '<span class="hint">己方全部</span>';
+      const rate = Number((a.options||{}).rate ?? 0.1);
+      const opts = RATE_OPTIONS.map(([v,t])=>
+        `<option value="${v}"${rate===v?' selected':''}>${t}</option>`).join('');
+      paramHtml = `<div class="field"><label>速度</label>
+        <select data-i="${i}" data-f="rate">${opts}</select></div>`;
     }
 
     /* ---- 扩展列 ---- */
