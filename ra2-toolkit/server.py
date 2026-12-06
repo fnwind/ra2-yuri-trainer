@@ -85,11 +85,23 @@ HEALTH_MAX_SANE = 1_000_000
 #   - 两个池都持久、不被消耗，到对象上限就停，由引擎 clamp
 #
 # 所以写 1 就等于「拥有 1 座科技医院 / 1 座科技机械商店」，速率与原生完全一致。
-# 档位大于 1 相当于多座同类建筑叠加（游戏本身就支持叠加）。
 # ---------------------------------------------------------------------------
 HEAL_POOL_OFF = 0x164        # 步兵
 VEHICLE_POOL_OFF = 0x168     # 车辆
-HEAL_POOL_BY_RATE = {1.0: 1000, 0.25: 3, 0.1: 1, 0.05: 1}
+HEAL_POOL_VALUE = 1          # 1 = 一座同类建筑的效果
+
+# ---------------------------------------------------------------------------
+# 建筑「维修中」标志：BuildingClass+0x6E8
+#
+# 定位方式：先采样找出血量正在上涨的建筑（用户手动点扳手维修的那个），
+# 再与其余未维修建筑做字节对比 —— 只有它 +0x6E8 为 1。
+# 实测：
+#   - 对残血建筑写 1 → 血量 375→399→431→463 持续上升，引擎自己修（并扣钱）
+#   - 修满后游戏自动把它清回 0（675→715→747→750，flag 1→0）
+#   - 写 +0x083 无效（已排除）
+# 所以只需对残血建筑置 1，剩下交给引擎。
+# ---------------------------------------------------------------------------
+BUILD_REPAIR_FLAG_OFF = 0x6E8
 
 # ---------------------------------------------------------------------------
 # 「随处建造」补丁集
@@ -418,12 +430,11 @@ class Game:
             return {"infantry": self.pm.read_u32(house + HEAL_POOL_OFF),
                     "vehicle": self.pm.read_u32(house + VEHICLE_POOL_OFF)}
 
-    def repair_all(self, dry_run=False, rate=0.1):
-        """把己方所有 Techno 的当前血量往真实上限推进。
-        上限直接取自 Type+0xa0（Strength），残血对象也能正确修满。
-        rate = 每秒恢复最大血量的比例（1.0 表示直接写满）。
-        返回 (处理数, 扫描数, 命中列表数)。"""
-        fixed = scanned = lists_ok = 0
+    def repair_all(self, dry_run=False):
+        """对己方所有残血建筑置「维修中」标志，交给引擎自己花钱修。
+        修满后游戏会自动把标志清回 0，无需我们善后。
+        返回 (本次置标志数, 扫描数, 命中列表数)。"""
+        started = scanned = lists_ok = 0
         with self.lock:
             if not self.connected():
                 raise RuntimeError("未连接游戏")
@@ -450,11 +461,11 @@ class Game:
                         continue
                     try:
                         tp = self.pm.read_u32(p + OBJ_TYPE_OFF)
-                        mx = self.pm.read_u32(tp + TYPE_HEALTH_OFF)
+                        limit = self.pm.read_u32(tp + TYPE_HEALTH_OFF)
                         cur = self.pm.read_u32(p + HEALTH_OFF)
                     except Exception:
                         continue
-                    if 0 < mx <= HEALTH_MAX_SANE and 0 <= cur <= mx:
+                    if 0 < limit <= HEALTH_MAX_SANE and 0 <= cur <= limit:
                         ok += 1
                 if ok == 0:
                     continue        # 不是 Techno 列表，跳过（避免误写）
@@ -471,21 +482,15 @@ class Game:
                     scanned += 1
                     if not (0 < limit <= HEALTH_MAX_SANE):
                         continue
-                    if cur >= limit:
-                        continue
-                    # 渐进回血：rate = 每秒恢复最大血量的比例，tick 间隔 0.3s
-                    if rate >= 1.0:
-                        new_cur = limit
-                    else:
-                        step = max(1, int(limit * rate * 0.3))
-                        new_cur = min(limit, cur + step)
+                    if cur <= 0 or cur >= limit:
+                        continue        # 已毁或已满血，不用修
                     if not dry_run:
                         try:
-                            self.pm.write_u32(p + HEALTH_OFF, new_cur)
+                            self.pm.write_u8(p + BUILD_REPAIR_FLAG_OFF, 1)
                         except Exception:
                             continue
-                    fixed += 1
-        return fixed, scanned, lists_ok
+                    started += 1
+        return started, scanned, lists_ok
 
     def debug_repair_dump(self):
         """诊断：返回本进程视角下每个对象的血量与真实上限。"""
@@ -541,25 +546,6 @@ def log(msg):
         LOG.pop(0)
 
 
-# 回血速度档位：值 = 每秒恢复最大血量的比例
-REPAIR_RATES = {1.0: "瞬间", 0.25: "快速", 0.1: "标准", 0.05: "缓慢"}
-
-
-def rate_desc(rate):
-    return REPAIR_RATES.get(round(rate, 3), f"{rate:.0%}/秒")
-
-
-def repair_rate_of(action=None):
-    if action is None:
-        action = next((x for x in ACTIONS if x.get("type") == "repair"), None)
-    if not action:
-        return 0.1
-    try:
-        return float(action.get("options", {}).get("rate", 0.1))
-    except (TypeError, ValueError):
-        return 0.1
-
-
 # ---------------------------------------------------------------------------
 # 动作执行
 # ---------------------------------------------------------------------------
@@ -597,21 +583,20 @@ def execute_action(action):
             if not (want_inf or want_veh or want_bld):
                 GAME.set_heal_pool(0, 0)
                 return False, f"{name}: 步兵 / 坦克 / 建筑 都没有勾选"
-            rate = repair_rate_of(action)
-            pool = HEAL_POOL_BY_RATE.get(rate, 1)
+            pool = HEAL_POOL_VALUE
             GAME.set_heal_pool(pool if want_inf else 0, pool if want_veh else 0)
             if want_bld:
-                fixed, scanned, lists_ok = GAME.repair_all(rate=rate)
-                REPAIR_STATE["last"] = (fixed, scanned, lists_ok)
+                started, scanned, lists_ok = GAME.repair_all()
+                REPAIR_STATE["last"] = (started, scanned, lists_ok)
             else:
-                fixed = 0
+                started = 0
             parts = []
             if want_inf:
                 parts.append("步兵")
             if want_veh:
                 parts.append("坦克")
             if want_bld:
-                parts.append(f"建筑（本轮回血 {fixed} 个）")
+                parts.append(f"建筑（本轮发起维修 {started} 个）")
             return True, f"{name}: 已开启 · 覆盖 {' / '.join(parts)}"
         else:
             return False, f"{name}: 未知类型 {typ}"
@@ -686,18 +671,16 @@ def tick_loop():
             if REPAIR_STATE.get("active"):
                 a = next((x for x in ACTIONS if x.get("type") == "repair"), None)
                 opts = (a.get("options") if a else {}) or {}
-                rate = repair_rate_of(a)
-                pool = HEAL_POOL_BY_RATE.get(rate, 1)
                 # 每轮续写回血池：换局/换玩家后 house 指针会变
                 GAME.set_heal_pool(
-                    pool if opts.get("infantry", True) else 0,
-                    pool if opts.get("vehicle", True) else 0)
+                    HEAL_POOL_VALUE if opts.get("infantry", True) else 0,
+                    HEAL_POOL_VALUE if opts.get("vehicle", True) else 0)
                 if opts.get("building", True):
-                    fixed, scanned, lists_ok = GAME.repair_all(rate=rate)
-                    REPAIR_STATE["last"] = (fixed, scanned, lists_ok)
+                    started, scanned, lists_ok = GAME.repair_all()
+                    REPAIR_STATE["last"] = (started, scanned, lists_ok)
                     REPAIR_STATE["last_error"] = None
-                    if fixed:
-                        log(f"[维修] 回血 {fixed} 个建筑（扫描 {scanned}）")
+                    if started:
+                        log(f"[维修] 发起维修 {started} 个残血建筑（扫描 {scanned}）")
     except Exception as e:
         REPAIR_STATE["last_error"] = f"{type(e).__name__}: {e}"
     finally:
