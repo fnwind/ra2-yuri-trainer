@@ -168,7 +168,7 @@ DEFAULT_ACTIONS = [
         "enabled": True,
         "value": 0,
         "hotkey": dict(FIXED_HOTKEYS["repair"]),
-        "options": {"rate": 0.1},
+        "options": {"infantry": True, "vehicle": True, "building": True},
     },
 ]
 ACTIONS_FILE = os.path.join(HERE, "actions.json")
@@ -398,16 +398,15 @@ class Game:
                     pass
         return done, len(units)
 
-    def set_heal_pool(self, value):
-        """同时设置步兵池与车辆池。1 = 1 座科技医院 / 1 座科技机械商店，0 = 关闭。"""
+    def set_heal_pool(self, infantry=0, vehicle=0):
+        """分别设置步兵池 / 车辆池。1 = 1 座科技医院 / 1 座科技机械商店，0 = 关闭。"""
         with self.lock:
             if not self.connected():
                 return
             house = self.pm.read_u32(self.base + 0x683D4C)
             if house:
-                v = int(value)
-                self.pm.write_u32(house + HEAL_POOL_OFF, v)
-                self.pm.write_u32(house + VEHICLE_POOL_OFF, v)
+                self.pm.write_u32(house + HEAL_POOL_OFF, int(infantry))
+                self.pm.write_u32(house + VEHICLE_POOL_OFF, int(vehicle))
 
     def get_heal_pool(self):
         with self.lock:
@@ -588,21 +587,32 @@ def execute_action(action):
         elif typ == "repair":
             on = bool(int(value))
             REPAIR_STATE["active"] = on
+            opts = action.get("options") or {}
             if not on:
-                GAME.set_heal_pool(0)
+                GAME.set_heal_pool(0, 0)
                 return True, f"{name}: 已关闭"
+            want_inf = bool(opts.get("infantry", True))
+            want_veh = bool(opts.get("vehicle", True))
+            want_bld = bool(opts.get("building", True))
+            if not (want_inf or want_veh or want_bld):
+                GAME.set_heal_pool(0, 0)
+                return False, f"{name}: 步兵 / 坦克 / 建筑 都没有勾选"
             rate = repair_rate_of(action)
             pool = HEAL_POOL_BY_RATE.get(rate, 1)
-            GAME.set_heal_pool(pool)
-            fixed, scanned, lists_ok = GAME.repair_all(rate=rate)
-            REPAIR_STATE["last"] = (fixed, scanned, lists_ok)
-            if scanned == 0:
-                return False, (f"{name}: 未找到己方对象（可能还没进入对局，"
-                               f"或对象列表尚未建立）")
-            speed = "原生速率（1 座医院 + 1 座机械商店）" if pool == 1 else f"{pool} 倍原生速率"
-            return True, (f"{name}: 已开启 · 步兵/车辆按{speed}回血，"
-                          f"{scanned} 个建筑按 {rate_desc(rate)} 补血，"
-                          f"本轮回血 {fixed} 个")
+            GAME.set_heal_pool(pool if want_inf else 0, pool if want_veh else 0)
+            if want_bld:
+                fixed, scanned, lists_ok = GAME.repair_all(rate=rate)
+                REPAIR_STATE["last"] = (fixed, scanned, lists_ok)
+            else:
+                fixed = 0
+            parts = []
+            if want_inf:
+                parts.append("步兵")
+            if want_veh:
+                parts.append("坦克")
+            if want_bld:
+                parts.append(f"建筑（本轮回血 {fixed} 个）")
+            return True, f"{name}: 已开启 · 覆盖 {' / '.join(parts)}"
         else:
             return False, f"{name}: 未知类型 {typ}"
     except Exception as e:
@@ -674,14 +684,20 @@ def tick_loop():
                 except Exception:
                     pass
             if REPAIR_STATE.get("active"):
-                rate = repair_rate_of()
-                # 每轮续写一次回血池：换局/换玩家后 house 指针会变，续写保证一直有效
-                GAME.set_heal_pool(HEAL_POOL_BY_RATE.get(rate, 1))
-                fixed, scanned, lists_ok = GAME.repair_all(rate=rate)
-                REPAIR_STATE["last"] = (fixed, scanned, lists_ok)
-                REPAIR_STATE["last_error"] = None
-                if fixed:
-                    log(f"[维修] 回血 {fixed} 个对象（扫描 {scanned}）")
+                a = next((x for x in ACTIONS if x.get("type") == "repair"), None)
+                opts = (a.get("options") if a else {}) or {}
+                rate = repair_rate_of(a)
+                pool = HEAL_POOL_BY_RATE.get(rate, 1)
+                # 每轮续写回血池：换局/换玩家后 house 指针会变
+                GAME.set_heal_pool(
+                    pool if opts.get("infantry", True) else 0,
+                    pool if opts.get("vehicle", True) else 0)
+                if opts.get("building", True):
+                    fixed, scanned, lists_ok = GAME.repair_all(rate=rate)
+                    REPAIR_STATE["last"] = (fixed, scanned, lists_ok)
+                    REPAIR_STATE["last_error"] = None
+                    if fixed:
+                        log(f"[维修] 回血 {fixed} 个建筑（扫描 {scanned}）")
     except Exception as e:
         REPAIR_STATE["last_error"] = f"{type(e).__name__}: {e}"
     finally:
@@ -783,6 +799,8 @@ class Handler(BaseHTTPRequestHandler):
                         for a in ACTIONS:
                             if a.get("id") == action.get("id"):
                                 a["value"] = int(action.get("value", 0))
+                                if action.get("type") == "repair" and "options" in action:
+                                    a["options"] = action["options"]
                         save_actions(ACTIONS)
             elif path == "/api/action_update":
                 # 单项即时更新：只改数值/选项，不重载热键（重载会短暂释放热键）

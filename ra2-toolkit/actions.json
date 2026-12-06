@@ -59,6 +59,10 @@
       "win": false,
       "key": 0
     },
-    "options": {}
+    "options": {
+      "infantry": true,
+      "vehicle": true,
+      "building": true
+    }
   }
 ]

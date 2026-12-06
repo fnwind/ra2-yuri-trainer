@@ -38,7 +38,7 @@
   /* ---- 动作卡片：固定列宽，保证各行控件左边缘对齐 ---- */
   .action-card { background:var(--card); border:1px solid var(--border); border-radius:10px;
     padding:14px 16px; margin-bottom:10px;
-    display:grid; grid-template-columns:minmax(200px,1fr) 150px 150px 76px 76px 68px;
+    display:grid; grid-template-columns:minmax(170px,1fr) 178px 140px 76px 76px 68px;
     align-items:center; column-gap:12px; }
   .action-card.disabled { opacity:.5; }
   .act-main { min-width:0; }
@@ -80,6 +80,13 @@
   .switch input:checked + .track::after { transform:translateX(16px); }
   .switch input:focus-visible + .track { box-shadow:0 0 0 3px rgba(31,111,235,.25); }
   .switch.on-text { color:var(--ok); }
+
+  /* 迷你开关：用于一行放多个目标 */
+  .switch.mini { gap:5px; font-size:11px; }
+  .switch.mini .track { width:26px; height:15px; }
+  .switch.mini .track::after { width:11px; height:11px; top:2px; left:2px; }
+  .switch.mini input:checked + .track::after { transform:translateX(11px); }
+  .tri { display:flex; align-items:center; gap:7px; }
 
   .bar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:16px; }
 
@@ -184,8 +191,6 @@ function hkText(hk){
 
 const TYPE_LABEL = {money:'资源', veterancy:'单位星级', buildanywhere:'建筑放置', repair:'血量维护'};
 const STAR_OPTIONS = [[0,'无星'],[1,'1 星老兵'],[2,'3 星精英']];
-// 回血速度：值为每秒恢复最大血量的比例
-const RATE_OPTIONS = [[1,'瞬间'],[0.25,'快速'],[0.1,'标准'],[0.05,'缓慢']];
 
 function renderActions(){
   const box=$('actionList'); box.innerHTML='';
@@ -204,11 +209,12 @@ function renderActions(){
       paramHtml = `<div class="field"><label>星级</label>
         <select data-i="${i}" data-f="value">${opts}</select></div>`;
     } else if(a.type==='repair'){
-      const rate = Number((a.options||{}).rate ?? 0.1);
-      const opts = RATE_OPTIONS.map(([v,t])=>
-        `<option value="${v}"${rate===v?' selected':''}>${t}</option>`).join('');
-      paramHtml = `<div class="field"><label>速度</label>
-        <select data-i="${i}" data-f="rate">${opts}</select></div>`;
+      const o = a.options || {};
+      const tri = [['infantry','步兵'],['vehicle','坦克'],['building','建筑']]
+        .map(([k,t])=>`<label class="switch mini"><input type="checkbox"
+             data-i="${i}" data-f="${k}" ${o[k]!==false?'checked':''}>
+             <span class="track"></span><span>${t}</span></label>`).join('');
+      paramHtml = `<div class="tri">${tri}</div>`;
     }
 
     /* ---- 扩展列 ---- */
@@ -274,6 +280,14 @@ function renderActions(){
         actions[i].enabled = el.checked;
         el.closest('.action-card').classList.toggle('disabled', !el.checked);
         await pushUpdate(i);
+      }
+      else if(f==='infantry' || f==='vehicle' || f==='building'){
+        // 三类目标单独开关：改动即时应用（重新写回血池 / 启停建筑补血）
+        actions[i].options = actions[i].options || {};
+        actions[i].options[f] = el.checked;
+        const r = await api('/api/action',{action:actions[i]});
+        toast(r.ok?r.msg:('失败: '+r.msg), !r.ok);
+        if(!r.ok) el.checked = !el.checked;
       }
       else if(f==='ba' || f==='repair'){
         // 开关型：直接执行（写内存补丁 / 启动维修循环）
