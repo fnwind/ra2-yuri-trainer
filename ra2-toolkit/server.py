@@ -9,6 +9,7 @@ RA2 Toolkit —— 本地 Web 后端（动作 + 全局热键版）
 """
 import os
 import json
+import time
 import threading
 import webbrowser
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -541,7 +542,9 @@ REPAIR_STATE = {"active": False, "last": None, "last_error": None, "ticks": 0}
 
 
 def log(msg):
-    LOG.append(msg)
+    """记录一条日志。时间在产生的这一刻就打上，前端直接显示，
+    不能在前端渲染时取 new Date()——那会让历史日志全部变成同一个时间。"""
+    LOG.append({"t": time.strftime("%H:%M:%S"), "m": msg})
     if len(LOG) > 200:
         LOG.pop(0)
 

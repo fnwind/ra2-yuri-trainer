@@ -170,9 +170,10 @@ async function api(path, body, method) {
 
 let actions = [];
 
-function logLine(msg, cls) {
+function logLine(msg, cls, ts) {
   const d = document.createElement('div');
-  const t = new Date().toLocaleTimeString('zh-CN',{hour12:false});
+  // 历史日志用后端记录时的时间戳；前端即时消息才取当前时间
+  const t = ts || new Date().toLocaleTimeString('zh-CN',{hour12:false});
   d.innerHTML = `<span class="t">[${t}]</span> <span class="${cls||''}">${msg}</span>`;
   $('log').appendChild(d);
   $('log').scrollTop = $('log').scrollHeight;
@@ -415,7 +416,10 @@ $('btnCfgSave').onclick=async()=>{
   actions=r.actions||[]; renderActions();
   await refreshStatus();
   const lr=await api('/api/log');
-  (lr.lines||[]).forEach(l=>logLine(l,'h'));
+  (lr.lines||[]).forEach(l=>{
+    if(typeof l === 'string') logLine(l,'h');          // 兼容旧格式
+    else logLine(l.m, 'h', l.t);
+  });
   setInterval(refreshStatus,2000);
 })();
 </script>
