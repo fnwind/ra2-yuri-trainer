@@ -38,7 +38,7 @@
   /* ---- 动作卡片：固定列宽，保证各行控件左边缘对齐 ---- */
   .action-card { background:var(--card); border:1px solid var(--border); border-radius:10px;
     padding:14px 16px; margin-bottom:10px;
-    display:grid; grid-template-columns:minmax(170px,1fr) 178px 140px 76px 76px 68px;
+    display:grid; grid-template-columns:minmax(170px,1fr) 158px 140px 76px 76px 68px;
     align-items:center; column-gap:12px; }
   .action-card.disabled { opacity:.5; }
   .act-main { min-width:0; }
@@ -81,12 +81,13 @@
   .switch input:focus-visible + .track { box-shadow:0 0 0 3px rgba(31,111,235,.25); }
   .switch.on-text { color:var(--ok); }
 
-  /* 迷你开关：用于一行放多个目标 */
-  .switch.mini { gap:5px; font-size:11px; }
-  .switch.mini .track { width:26px; height:15px; }
-  .switch.mini .track::after { width:11px; height:11px; top:2px; left:2px; }
-  .switch.mini input:checked + .track::after { transform:translateX(11px); }
-  .tri { display:flex; align-items:center; gap:7px; }
+  /* 目标多选框：传统 checkbox 样式 */
+  .chk { display:inline-flex; align-items:center; gap:5px; font-size:12px; color:#555;
+    cursor:pointer; white-space:nowrap; user-select:none; }
+  .chk input[type=checkbox] { width:14px; height:14px; margin:0; flex:none;
+    accent-color:var(--accent2); cursor:pointer; }
+  .chk input[type=checkbox]:focus-visible { outline:2px solid rgba(31,111,235,.35); outline-offset:1px; }
+  .tri { display:flex; align-items:center; gap:12px; }
 
   .bar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:16px; }
 
@@ -211,9 +212,8 @@ function renderActions(){
     } else if(a.type==='repair'){
       const o = a.options || {};
       const tri = [['infantry','步兵'],['vehicle','坦克'],['building','建筑']]
-        .map(([k,t])=>`<label class="switch mini"><input type="checkbox"
-             data-i="${i}" data-f="${k}" ${o[k]!==false?'checked':''}>
-             <span class="track"></span><span>${t}</span></label>`).join('');
+        .map(([k,t])=>`<label class="chk"><input type="checkbox"
+             data-i="${i}" data-f="${k}" ${o[k]!==false?'checked':''}>${t}</label>`).join('');
       paramHtml = `<div class="tri">${tri}</div>`;
     }
 
