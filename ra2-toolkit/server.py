@@ -273,6 +273,7 @@ class Game:
             if self.pm:
                 self.pm.close()
             self.pm = self.base = self.pid = self.name = None
+            REPAIR_STARTED.clear()   # 换进程后地址失效，日志去重记录一并作废
             return {"ok": True, "msg": "已断开"}
 
     def connected(self):
@@ -434,8 +435,10 @@ class Game:
     def repair_all(self, dry_run=False):
         """对己方所有残血建筑置「维修中」标志，交给引擎自己花钱修。
         修满后游戏会自动把标志清回 0，无需我们善后。
-        返回 (本次置标志数, 扫描数, 命中列表数)。"""
-        started = scanned = lists_ok = 0
+        返回 (维修中数量, 扫描数, 命中列表数, 新发起数)。
+        最后一个值用于日志：只在建筑首次进入维修状态时提示，避免 tick 刷屏。"""
+        started = scanned = lists_ok = newly = 0
+        still = set()
         with self.lock:
             if not self.connected():
                 raise RuntimeError("未连接游戏")
@@ -485,13 +488,19 @@ class Game:
                         continue
                     if cur <= 0 or cur >= limit:
                         continue        # 已毁或已满血，不用修
+                    still.add(p)
                     if not dry_run:
                         try:
                             self.pm.write_u8(p + BUILD_REPAIR_FLAG_OFF, 1)
                         except Exception:
                             continue
                     started += 1
-        return started, scanned, lists_ok
+                    if p not in REPAIR_STARTED:
+                        newly += 1
+        # 只保留当前仍在维修的建筑：修满或已消失的会被移除，下次受伤可再次提示
+        REPAIR_STARTED.clear()
+        REPAIR_STARTED.update(still)
+        return started, scanned, lists_ok, newly
 
     def debug_repair_dump(self):
         """诊断：返回本进程视角下每个对象的血量与真实上限。"""
@@ -539,6 +548,7 @@ GAME = Game()
 LOG = []
 LOCK_STATE = {}  # action_id -> {"active": bool, "value": int}
 REPAIR_STATE = {"active": False, "last": None, "last_error": None, "ticks": 0}
+REPAIR_STARTED = set()   # 已经记过日志的维修中建筑，避免 tick 每秒刷屏
 
 
 def log(msg):
@@ -589,7 +599,7 @@ def execute_action(action):
             pool = HEAL_POOL_VALUE
             GAME.set_heal_pool(pool if want_inf else 0, pool if want_veh else 0)
             if want_bld:
-                started, scanned, lists_ok = GAME.repair_all()
+                started, scanned, lists_ok, _newly = GAME.repair_all()
                 REPAIR_STATE["last"] = (started, scanned, lists_ok)
             else:
                 started = 0
@@ -679,11 +689,12 @@ def tick_loop():
                     HEAL_POOL_VALUE if opts.get("infantry", True) else 0,
                     HEAL_POOL_VALUE if opts.get("vehicle", True) else 0)
                 if opts.get("building", True):
-                    started, scanned, lists_ok = GAME.repair_all()
+                    started, scanned, lists_ok, newly = GAME.repair_all()
                     REPAIR_STATE["last"] = (started, scanned, lists_ok)
                     REPAIR_STATE["last_error"] = None
-                    if started:
-                        log(f"[维修] 发起维修 {started} 个残血建筑（扫描 {scanned}）")
+                    # 只在建筑刚被打伤、首次发起维修时记一条，避免 tick 每秒刷屏
+                    if newly:
+                        log(f"[维修] 发起维修 {newly} 个残血建筑（当前共 {started} 个维修中）")
     except Exception as e:
         REPAIR_STATE["last_error"] = f"{type(e).__name__}: {e}"
     finally:

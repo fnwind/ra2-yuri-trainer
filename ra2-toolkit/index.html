@@ -96,11 +96,26 @@
 
   .bar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:16px; }
 
+  /* ---- 日志卡片 ---- */
+  .logcard { background:var(--card); border:1px solid var(--border); border-radius:10px;
+    padding:15px 16px 10px; margin-top:18px; }
+  .logcard-head { display:flex; align-items:baseline; gap:10px; margin-bottom:11px; }
+  .logcard-head .section-title { margin:0; }
+  .logcard-hint { color:#a3a9b2; font-size:11.5px; }
+
   #log { background:#15181d; color:#c8d0da; font-family:Consolas,monospace; font-size:12px;
-    border-radius:8px; padding:12px 14px; height:140px; overflow:auto; line-height:1.6; }
+    border-radius:8px; padding:12px 14px; height:140px; min-height:80px;
+    overflow:auto; line-height:1.65; }
   #log .t { color:#6f7783; }
   #log .e { color:#ff8b82; }
   #log .h { color:#7ec9ff; }
+
+  /* 拖拽把手：拖动调整日志高度 */
+  .log-resizer { height:13px; margin-top:4px; cursor:ns-resize;
+    display:flex; align-items:center; justify-content:center; }
+  .log-resizer::after { content:''; width:54px; height:3px; border-radius:3px;
+    background:#d3d9e0; transition:background .15s, width .15s; }
+  .log-resizer:hover::after { background:#9aa5b3; width:74px; }
 
   .note { background:#fff8e9; border:1px solid #f3dfae; color:#7a5c12;
     border-radius:8px; padding:12px 14px; font-size:13px; line-height:1.7; margin-bottom:16px; }
@@ -139,9 +154,13 @@
 
   <div id="actionList"></div>
 
-  <div style="background:var(--card);border:1px solid var(--border);border-radius:10px;padding:16px 18px;margin-top:18px">
-    <h2 style="margin:0 0 12px;font-size:15px">日志</h2>
+  <div class="logcard">
+    <div class="logcard-head">
+      <h2 class="section-title">日志</h2>
+      <span class="logcard-hint">拖动下方把手可调整高度，双击复位</span>
+    </div>
     <div id="log"></div>
+    <div class="log-resizer" id="logResizer" title="拖动调整高度，双击复位"></div>
   </div>
 </div>
 
@@ -170,13 +189,20 @@ async function api(path, body, method) {
 
 let actions = [];
 
+const LOG_MAX_ROWS = 300;
+const LOG_DEFAULT_H = 140;
+
 function logLine(msg, cls, ts) {
+  const box = $('log');
+  // 只有原本就贴着底部时才自动滚动，避免用户往上翻历史时被强行拉回
+  const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 8;
   const d = document.createElement('div');
   // 历史日志用后端记录时的时间戳；前端即时消息才取当前时间
   const t = ts || new Date().toLocaleTimeString('zh-CN',{hour12:false});
   d.innerHTML = `<span class="t">[${t}]</span> <span class="${cls||''}">${msg}</span>`;
-  $('log').appendChild(d);
-  $('log').scrollTop = $('log').scrollHeight;
+  box.appendChild(d);
+  while (box.children.length > LOG_MAX_ROWS) box.removeChild(box.firstChild);
+  if (atBottom) box.scrollTop = box.scrollHeight;
 }
 function toast(msg, err){ logLine(msg, err?'e':''); }
 
@@ -411,16 +437,93 @@ $('btnCfgSave').onclick=async()=>{
   $('cfgModal').style.display='none';
 };
 
+/* ---- 日志自动刷新：只追加新行，不重建整个列表 ---- */
+let logCursor = null;                 // 最后一条的 (时间|内容) 作为游标
+const logKey = l => (typeof l === 'string') ? l : (l.t + '|' + l.m);
+
+function renderRemoteLine(l){
+  if(typeof l === 'string') logLine(l,'h');        // 兼容旧格式
+  else logLine(l.m, 'h', l.t);
+}
+
+async function refreshLog(){
+  let lines;
+  try {
+    lines = (await api('/api/log')).lines || [];
+  } catch(e) {
+    return;
+  }
+  if(!lines.length) return;
+
+  if(logCursor === null){
+    $('log').innerHTML = '';
+    lines.forEach(renderRemoteLine);
+  } else {
+    const idx = lines.findIndex(l => logKey(l) === logCursor);
+    if(idx < 0){
+      // 游标已被后端 200 条窗口滚掉：整体重建
+      $('log').innerHTML = '';
+      lines.forEach(renderRemoteLine);
+    } else {
+      lines.slice(idx + 1).forEach(renderRemoteLine);
+    }
+  }
+  logCursor = logKey(lines[lines.length - 1]);
+}
+
+/* ---- 日志卡片高度：拖动把手调节，记住上次的高度 ---- */
+(function initLogResize(){
+  const log = $('log'), bar = $('logResizer');
+  const KEY = 'ra2toolkit.logHeight';
+
+  try {
+    const saved = parseInt(localStorage.getItem(KEY) || '', 10);
+    if(Number.isFinite(saved) && saved >= 80) log.style.height = saved + 'px';
+  } catch(e) {}
+
+  let dragging = false, y0 = 0, h0 = 0;
+
+  const persist = () => {
+    try { localStorage.setItem(KEY, String(log.offsetHeight)); } catch(e) {}
+  };
+
+  bar.addEventListener('mousedown', e => {
+    dragging = true;
+    y0 = e.clientY;
+    h0 = log.offsetHeight;
+    document.body.style.userSelect = 'none';
+    document.body.style.cursor = 'ns-resize';
+    e.preventDefault();
+  });
+
+  window.addEventListener('mousemove', e => {
+    if(!dragging) return;
+    const maxH = Math.max(120, window.innerHeight - 240);
+    const h = Math.min(maxH, Math.max(80, h0 + (e.clientY - y0)));
+    log.style.height = h + 'px';
+  });
+
+  window.addEventListener('mouseup', () => {
+    if(!dragging) return;
+    dragging = false;
+    document.body.style.userSelect = '';
+    document.body.style.cursor = '';
+    persist();
+  });
+
+  bar.addEventListener('dblclick', () => {
+    log.style.height = LOG_DEFAULT_H + 'px';
+    persist();
+  });
+})();
+
 (async()=>{
   const r=await api('/api/actions');
   actions=r.actions||[]; renderActions();
   await refreshStatus();
-  const lr=await api('/api/log');
-  (lr.lines||[]).forEach(l=>{
-    if(typeof l === 'string') logLine(l,'h');          // 兼容旧格式
-    else logLine(l.m, 'h', l.t);
-  });
+  await refreshLog();
   setInterval(refreshStatus,2000);
+  setInterval(refreshLog,1000);
 })();
 </script>
 </body>
